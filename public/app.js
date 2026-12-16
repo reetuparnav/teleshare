@@ -326,7 +326,10 @@
       const u = new URL(media.url);
       $('pageTitle').textContent = (media.title || u.hostname) + (media.episode ? ' (' + media.episode + ')' : '');
       $('pageHost').textContent = u.hostname;
-      $('pageOpen').href = media.url + '#teleshare=' + encodeURIComponent(roomId) + '&server=' + encodeURIComponent(location.origin);
+      // On hash-routed sites (#watch/movie/123) the invite params go after the route.
+      const hi = media.url.indexOf('#'), route = hi < 0 ? '' : media.url.slice(hi);
+      const params = 'teleshare=' + encodeURIComponent(roomId) + '&server=' + encodeURIComponent(location.origin);
+      $('pageOpen').href = route.length > 1 ? media.url + (route.includes('?') ? '&' : '?') + params : media.url.split('#')[0] + '#' + params;
       return;
     }
     player = media.kind === 'youtube' ? makeYouTubePlayer(media) : makeFilePlayer(media);

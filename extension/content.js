@@ -43,13 +43,35 @@
   // /ref=… path segments), but query params that usually name the video or episode count
   // (YouTube's ?v=, many sites' ?ep= / ?episode= / ?id=).
   const EPISODE_PARAMS = /^(v|ep|episode|episode_?id|eid|e|id|vid|video|video_?id|s|season)$/i;
+  // Some sites route with the hash (SweetFox: https://sweetfox.st/#watch/movie/123?s=1&e=1),
+  // so that part says which film it is and must be kept. A plain #anchor, or our own
+  // teleshare=/server= invite params, are dropped.
+  const OUR_PARAMS = /^(teleshare|server)$/;
+  function hashRoute(hash) {
+    const h = String(hash || '').replace(/^#/, '');
+    const qi = h.indexOf('?');
+    const path = qi < 0 ? h : h.slice(0, qi);
+    if (!path || path.includes('=') || !(/^[/!]/.test(path) || path.includes('/'))) return '';
+    const query = qi < 0 ? '' : h.slice(qi + 1).split('&').filter((kv) => kv && !OUR_PARAMS.test(kv.split('=')[0])).join('&');
+    return '#' + path + (query ? '?' + query : '');
+  }
   const pageKey = (url) => safe(() => {
     const u = new URL(url);
     const keep = [...u.searchParams].filter(([k]) => EPISODE_PARAMS.test(k)).sort(([a], [b]) => (a < b ? -1 : 1))
       .map(([k, v]) => k + '=' + v).join('&');
-    return u.origin + u.pathname.replace(/\/ref=[^/]*/g, '').replace(/\/+$/, '') + (keep ? '?' + keep : '');
+    const route = hashRoute(u.hash);
+    return u.origin + u.pathname.replace(/\/ref=[^/]*/g, '').replace(/\/+$/, '') + (keep ? '?' + keep : '') +
+      route.replace(/([?&])t=[^&]*&?/, '$1').replace(/[?&]$/, '');
   }, url);
-  const cleanUrl = () => location.href.split('#')[0];
+  const cleanUrl = () => location.href.split('#')[0] + hashRoute(location.hash);
+  // A link to url that also joins the party. On a hash-routed site the params go after the
+  // route, so the site still opens the right film.
+  function inviteFor(url, room, server) {
+    const i = url.indexOf('#');
+    const base = i < 0 ? url : url.slice(0, i), route = i < 0 ? '' : hashRoute(url.slice(i));
+    const params = 'teleshare=' + room + '&server=' + encodeURIComponent(server);
+    return route ? base + route + (route.includes('?') ? '&' : '?') + params : base + '#' + params;
+  }
 
   // ------------------------------------------------------------ settings & session
   let settings = { server: DEFAULT_SERVER, name: '' };
@@ -224,9 +246,9 @@
       session.follow = true; saveSession();
       setTimeout(() => { if (state && state.media && !roomMatchesPage()) location.assign(state.media.url); }, 1200);
     } else if (target.origin === location.origin) {
-      ui.banner(`The party is watching ${where}.`, 'open', state.media.url + '#teleshare=' + session.room + '&server=' + encodeURIComponent(session.server));
+      ui.banner(`The party is watching ${where}.`, 'open', inviteFor(state.media.url, session.room, session.server));
     } else {
-      ui.banner(`The party is watching “${state.media.title}”${target.origin === location.origin ? '' : ' on ' + target.hostname}.`, 'open', state.media.url + '#teleshare=' + session.room + '&server=' + encodeURIComponent(session.server));
+      ui.banner(`The party is watching “${state.media.title}”${target.origin === location.origin ? '' : ' on ' + target.hostname}.`, 'open', inviteFor(state.media.url, session.room, session.server));
     }
   }
 
@@ -235,6 +257,7 @@
   let blocked = false;
   let seekCooldownUntil = 0;
   let ourSeekAt = 0;
+  let boundAt = 0;
   let recentHardSeeks = [];
   let lastDrift = 0;
   let lastUserInput = 0;
@@ -337,34 +360,35 @@
     }
   }
 
-  function findLocalVideo() {
-    let best = null, bestArea = 0;
-    for (const v of document.querySelectorAll('video')) {
-      const r = v.getBoundingClientRect();
-      const area = r.width * r.height;
-      if (area > bestArea && r.width > 120 && r.height > 80) { best = v; bestArea = area; }
-    }
-    return best ? { v: best, area: bestArea } : null;
-  }
-
-  // The biggest video wins, whether it's in this page or in an embed.
+  // The page's own best video, and each embed's best (as reported), compete on the same
+  // terms: a visible video that has something loaded beats a hidden or empty one, then the
+  // bigger one wins. Area alone isn't enough: some sites keep an empty <video> the same
+  // size as the real one, just hidden.
   function findVideo() {
-    const local = findLocalVideo();
-    let best = local ? localHandle(local.v) : null, bestArea = local ? local.area : 0;
+    const local = pickVideo();
+    let best = local ? localHandle(local.v) : null, bestRank = local ? local.rank : null;
     const n = Date.now();
     for (const [frameId, f] of frames) {
       if (!f.snap || n - f.seenAt > 2500) continue;
-      if (f.snap.area > bestArea) { best = remoteHandle(frameId, f.snap.vid); bestArea = f.snap.area; }
+      const rank = f.snap.rank || { tier: 0, area: f.snap.area || 0, playing: !f.snap.paused };
+      if (!bestRank || betterRank(rank, bestRank)) { best = remoteHandle(frameId, f.snap.vid); bestRank = rank; }
     }
     return best;
   }
 
   function onVideoEvent(name, user) {
     if (!session || !roomMatchesPage() || !state || !video) return;
+    // Players often pause around a seek, and a player that has just appeared (the viewer
+    // pressed play to start it) jumps around while it starts up. Those come right after a
+    // real click, so without this they'd be broadcast as the viewer's own pause or seek and
+    // pause, or rewind, everyone else.
+    // (A play is never harmful here: it only counts when the room is paused.)
+    const n = Date.now();
+    if (name === 'pause' && (video.seeking || n - ourSeekAt < 2000 || n - boundAt < 3000)) return;
     if (name === 'play') { if (!state.playing && user) act('play', video.currentTime); }
     else if (name === 'pause') { if (!video.ended && state.playing && user) act('pause', video.currentTime); }
     else if (name === 'seeked') {
-      if (Date.now() - ourSeekAt < 1500) return; // our own correction landing
+      if (n - ourSeekAt < 1500 || n - boundAt < 3000) return; // our own correction landing, or the player starting up
       if (Math.abs(video.currentTime - expected()) > 1 && user) act('seek', video.currentTime);
     } else if (name === 'ended') {
       if (state.playing) conn.send({ t: 'ended', position: video.duration, mediaUrl: state.media.url });
@@ -374,6 +398,9 @@
   function bindVideo(h) {
     if ((h && h.key) === (video && video.key)) return;
     video = h;
+    // A video that turns up while the party is already playing is someone joining: their
+    // player is about to be jumped to the party's time.
+    boundAt = session && state && state.playing ? Date.now() : 0;
     playPending = false;
     ui.refresh();
   }
@@ -826,7 +853,7 @@
     await loadSettings();
     identity = pageIdentity();
     // Invite links look like https://site/watch/123#teleshare=ROOM&server=https%3A%2F%2Fserver
-    const hash = new URLSearchParams(location.hash.slice(1));
+    const hash = new URLSearchParams(location.hash.slice(1).replace(/^[^?]*\?(?=.*teleshare=)/, ''));
     const fromHash = hash.get('teleshare');
     if (fromHash && /^[A-Za-z0-9_-]{3,32}$/.test(fromHash)) {
       history.replaceState(history.state, '', cleanUrl()); // keep the site's own router happy
@@ -837,6 +864,72 @@
     if (saved && saved.room) { startParty({ room: saved.room, server: saved.server }); everJoined = true; } // a reload is a rejoin
   })();
   // ------------------------------------------------------------ embedded-frame agent
+  // ------------------------------------------------------------ choosing the video
+  // Used by the top page and by embedded frames. Ranks every <video> big enough to be a
+  // player (not a thumbnail preview): first by whether it has something loaded, then by
+  // whether it's actually visible, then on screen, then size. An empty or hidden <video>
+  // only wins when there's nothing better.
+  function rankVideo(v) {
+    const r = v.getBoundingClientRect();
+    if (r.width <= 120 || r.height <= 80) return null;
+    const hasSource = v.readyState > 0 || !!v.srcObject || (!!v.currentSrc && !v.error) ||
+      (Number.isFinite(v.duration) && v.duration > 0);
+    let visible = true;
+    try {
+      if (typeof v.checkVisibility === 'function') {
+        visible = v.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true });
+      } else {
+        const cs = getComputedStyle(v);
+        visible = cs.visibility !== 'hidden' && cs.display !== 'none' && parseFloat(cs.opacity) > 0;
+      }
+    } catch (_) { /* keep visible */ }
+    const onScreen = r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth;
+    return { tier: (hasSource ? 4 : 0) + (visible ? 2 : 0) + (onScreen ? 1 : 0), area: r.width * r.height, playing: !v.paused };
+  }
+  function betterRank(a, b) {
+    if (a.tier !== b.tier) return a.tier > b.tier;
+    // Two players about the same size (e.g. stacked on top of each other): the playing one.
+    if (Math.abs(a.area - b.area) <= 0.05 * Math.max(a.area, b.area) && a.playing !== b.playing) return a.playing;
+    return a.area > b.area;
+  }
+  // Some players put their <video> inside a web component's shadow root, where a normal
+  // querySelectorAll can't see it. Extensions can look inside both open and closed ones.
+  function shadowVideos(root, out, depth) {
+    if (depth > 8) return;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    for (let el = walker.nextNode(); el; el = walker.nextNode()) {
+      let sr = el.shadowRoot;
+      if (!sr && el.localName.includes('-')) {
+        try { sr = chrome.dom && chrome.dom.openOrClosedShadowRoot ? chrome.dom.openOrClosedShadowRoot(el) : null; } catch (_) { sr = null; }
+      }
+      if (!sr) continue;
+      for (const v of sr.querySelectorAll('video')) out.push(v);
+      shadowVideos(sr, out, depth + 1);
+    }
+  }
+  function pickVideo() {
+    const pick = (list) => {
+      let best = null, bestRank = null;
+      for (const v of list) {
+        const rank = rankVideo(v);
+        if (rank && (!bestRank || betterRank(rank, bestRank))) { best = v; bestRank = rank; }
+      }
+      return best ? { v: best, rank: bestRank, area: bestRank.area } : null;
+    };
+    const light = pick(document.querySelectorAll('video'));
+    // Only walk shadow roots (slower) when the page's own videos aren't a clear winner.
+    if (light && light.rank.tier === 7) return light;
+    // The walk is cached for 2 s; a removed video just ranks as null afterwards.
+    // (Kept on the function because frames return before the top page's code runs.)
+    const c = pickVideo.cache || (pickVideo.cache = { at: 0, list: [] });
+    if (Date.now() - c.at > 2000) { c.list = []; shadowVideos(document, c.list, 0); c.at = Date.now(); }
+    const deep = c.list;
+    if (!deep.length) return light;
+    const shadow = pick(deep);
+    if (!light) return shadow;
+    return shadow && betterRank(shadow.rank, light.rank) ? shadow : light;
+  }
+
   // Runs inside iframes. Reports this frame's main video to the top page (through the
   // extension's background worker, so the page itself can't forge these messages) and
   // carries out play/pause/seek commands. It only talks while the top page is in a party.
@@ -850,33 +943,25 @@
     const up = (msg) => { try { chrome.runtime.sendMessage({ __ts: 'up', msg }).catch(() => {}); } catch (_) { activeUntil = 0; } };
     const vidOf = (v) => { if (!vids.has(v)) vids.set(v, Math.random().toString(36).slice(2, 10)); return vids.get(v); };
 
-    function pick() {
-      let best = null, bestArea = 0;
-      for (const v of document.querySelectorAll('video')) {
-        const r = v.getBoundingClientRect();
-        const area = r.width * r.height;
-        if (area > bestArea && r.width > 120 && r.height > 80) { best = v; bestArea = area; }
-      }
-      return best ? { v: best, area: bestArea } : null;
-    }
-    function snapOf(v, area) {
+    function snapOf(v) {
+      const rank = rankVideo(v) || { tier: 0, area: 0, playing: !v.paused };
       return { vid: vidOf(v), t: v.currentTime, paused: v.paused, ended: v.ended, seeking: v.seeking,
-        duration: Number.isFinite(v.duration) ? v.duration : 0, readyState: v.readyState, rate: v.playbackRate, area };
+        duration: Number.isFinite(v.duration) ? v.duration : 0, readyState: v.readyState, rate: v.playbackRate,
+        area: rank.area, rank };
     }
     function report() {
       if (Date.now() > activeUntil) return;
-      const p = pick();
+      const p = pickVideo();
       if (!p) return;
       bind(p.v);
-      up({ type: 'snap', snap: snapOf(p.v, p.area) });
+      up({ type: 'snap', snap: snapOf(p.v) });
     }
     function bind(v) {
       if (bound === v) return;
       bound = v;
       const send = (name, user) => {
         if (bound !== v || Date.now() > activeUntil) return;
-        const r = v.getBoundingClientRect();
-        up({ type: 'event', name, vid: vidOf(v), user, snap: snapOf(v, r.width * r.height) });
+        up({ type: 'event', name, vid: vidOf(v), user, snap: snapOf(v) });
       };
       v.addEventListener('play', () => send('play', recently(1500)));
       v.addEventListener('pause', () => send('pause', recently(1500)));

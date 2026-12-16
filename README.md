@@ -54,7 +54,9 @@ follows a real click or key press and disagrees with the room. The site's own au
 buffering pauses and Teleshare's corrections are never broadcast, so nobody gets paused by a
 ghost. Videos inside embedded players from other sites (common on anime and aggregator sites)
 are found and synced too: the page and the embed talk through the extension, so the site
-can't forge those messages. On Netflix, seeks go through Netflix's own player API, because setting the video time
+can't forge those messages. When a page has several videos, the one that's visible and actually has
+something loaded wins, so a hidden or empty `<video>` the site keeps around doesn't fool it. Players
+that hide their video inside a web component, or in a `blob:` embed, are found too. On Netflix, seeks go through Netflix's own player API, because setting the video time
 directly crashes Netflix's player (error M7375).
 
 ## How it works
