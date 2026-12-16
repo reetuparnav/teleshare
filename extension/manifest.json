@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Teleshare",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Watch videos on any site in sync with friends, with a shared chat.",
   "action": {
     "default_title": "Teleshare",
