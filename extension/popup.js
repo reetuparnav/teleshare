@@ -26,14 +26,14 @@ function render(status) {
   }
 }
 
-// Accepts a room code, a Teleshare link (https://server/r/CODE) or a site link with #teleshare=CODE.
+// Accepts a room code, a Teleshare link (https://server/r/CODE) or a site link with #teleshare=CODE (or #route?teleshare=CODE).
 function parseInvite(text) {
   const s = text.trim();
   let m = s.match(/^(https?:\/\/[^/]+)\/r\/([A-Za-z0-9_-]{3,32})/);
   if (m) return { room: m[2], server: m[1] };
-  m = s.match(/[#&]teleshare=([A-Za-z0-9_-]{3,32})/);
+  m = s.match(/[#&?]teleshare=([A-Za-z0-9_-]{3,32})/);
   if (m) {
-    const srv = s.match(/[#&]server=([^&]+)/);
+    const srv = s.match(/[#&?]server=([^&]+)/);
     return { room: m[1], server: srv ? decodeURIComponent(srv[1]) : undefined };
   }
   return /^[A-Za-z0-9_-]{3,32}$/.test(s) ? { room: s } : null;

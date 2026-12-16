@@ -43,13 +43,35 @@
   // /ref=… path segments), but query params that usually name the video or episode count
   // (YouTube's ?v=, many sites' ?ep= / ?episode= / ?id=).
   const EPISODE_PARAMS = /^(v|ep|episode|episode_?id|eid|e|id|vid|video|video_?id|s|season)$/i;
+  // Some sites route with the hash (SweetFox: https://sweetfox.st/#watch/movie/123?s=1&e=1),
+  // so that part says which film it is and must be kept. A plain #anchor, or our own
+  // teleshare=/server= invite params, are dropped.
+  const OUR_PARAMS = /^(teleshare|server)$/;
+  function hashRoute(hash) {
+    const h = String(hash || '').replace(/^#/, '');
+    const qi = h.indexOf('?');
+    const path = qi < 0 ? h : h.slice(0, qi);
+    if (!path || path.includes('=') || !(/^[/!]/.test(path) || path.includes('/'))) return '';
+    const query = qi < 0 ? '' : h.slice(qi + 1).split('&').filter((kv) => kv && !OUR_PARAMS.test(kv.split('=')[0])).join('&');
+    return '#' + path + (query ? '?' + query : '');
+  }
   const pageKey = (url) => safe(() => {
     const u = new URL(url);
     const keep = [...u.searchParams].filter(([k]) => EPISODE_PARAMS.test(k)).sort(([a], [b]) => (a < b ? -1 : 1))
       .map(([k, v]) => k + '=' + v).join('&');
-    return u.origin + u.pathname.replace(/\/ref=[^/]*/g, '').replace(/\/+$/, '') + (keep ? '?' + keep : '');
+    const route = hashRoute(u.hash);
+    return u.origin + u.pathname.replace(/\/ref=[^/]*/g, '').replace(/\/+$/, '') + (keep ? '?' + keep : '') +
+      route.replace(/([?&])t=[^&]*&?/, '$1').replace(/[?&]$/, '');
   }, url);
-  const cleanUrl = () => location.href.split('#')[0];
+  const cleanUrl = () => location.href.split('#')[0] + hashRoute(location.hash);
+  // A link to url that also joins the party. On a hash-routed site the params go after the
+  // route, so the site still opens the right film.
+  function inviteFor(url, room, server) {
+    const i = url.indexOf('#');
+    const base = i < 0 ? url : url.slice(0, i), route = i < 0 ? '' : hashRoute(url.slice(i));
+    const params = 'teleshare=' + room + '&server=' + encodeURIComponent(server);
+    return route ? base + route + (route.includes('?') ? '&' : '?') + params : base + '#' + params;
+  }
 
   // ------------------------------------------------------------ settings & session
   let settings = { server: DEFAULT_SERVER, name: '' };
@@ -224,9 +246,9 @@
       session.follow = true; saveSession();
       setTimeout(() => { if (state && state.media && !roomMatchesPage()) location.assign(state.media.url); }, 1200);
     } else if (target.origin === location.origin) {
-      ui.banner(`The party is watching ${where}.`, 'open', state.media.url + '#teleshare=' + session.room + '&server=' + encodeURIComponent(session.server));
+      ui.banner(`The party is watching ${where}.`, 'open', inviteFor(state.media.url, session.room, session.server));
     } else {
-      ui.banner(`The party is watching “${state.media.title}”${target.origin === location.origin ? '' : ' on ' + target.hostname}.`, 'open', state.media.url + '#teleshare=' + session.room + '&server=' + encodeURIComponent(session.server));
+      ui.banner(`The party is watching “${state.media.title}”${target.origin === location.origin ? '' : ' on ' + target.hostname}.`, 'open', inviteFor(state.media.url, session.room, session.server));
     }
   }
 
@@ -356,13 +378,13 @@
 
   function onVideoEvent(name, user) {
     if (!session || !roomMatchesPage() || !state || !video) return;
-    // Players often pause and resume around a seek, and a player that has just appeared
-    // (the viewer pressed play to start it) jumps around while it starts up. Those come right
-    // after a real click, so without this they'd be broadcast as the viewer's own pause/play
-    // and pause, or rewind, everyone else.
+    // Players often pause around a seek, and a player that has just appeared (the viewer
+    // pressed play to start it) jumps around while it starts up. Those come right after a
+    // real click, so without this they'd be broadcast as the viewer's own pause or seek and
+    // pause, or rewind, everyone else.
+    // (A play is never harmful here: it only counts when the room is paused.)
     const n = Date.now();
-    const settling = video.seeking || n - ourSeekAt < 2000 || n - boundAt < 3000;
-    if ((name === 'play' || name === 'pause') && settling) return;
+    if (name === 'pause' && (video.seeking || n - ourSeekAt < 2000 || n - boundAt < 3000)) return;
     if (name === 'play') { if (!state.playing && user) act('play', video.currentTime); }
     else if (name === 'pause') { if (!video.ended && state.playing && user) act('pause', video.currentTime); }
     else if (name === 'seeked') {
@@ -376,7 +398,9 @@
   function bindVideo(h) {
     if ((h && h.key) === (video && video.key)) return;
     video = h;
-    boundAt = Date.now();
+    // A video that turns up while the party is already playing is someone joining: their
+    // player is about to be jumped to the party's time.
+    boundAt = session && state && state.playing ? Date.now() : 0;
     playPending = false;
     ui.refresh();
   }
@@ -829,7 +853,7 @@
     await loadSettings();
     identity = pageIdentity();
     // Invite links look like https://site/watch/123#teleshare=ROOM&server=https%3A%2F%2Fserver
-    const hash = new URLSearchParams(location.hash.slice(1));
+    const hash = new URLSearchParams(location.hash.slice(1).replace(/^[^?]*\?(?=.*teleshare=)/, ''));
     const fromHash = hash.get('teleshare');
     if (fromHash && /^[A-Za-z0-9_-]{3,32}$/.test(fromHash)) {
       history.replaceState(history.state, '', cleanUrl()); // keep the site's own router happy
