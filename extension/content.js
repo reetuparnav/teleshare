@@ -337,24 +337,18 @@
     }
   }
 
-  function findLocalVideo() {
-    let best = null, bestArea = 0;
-    for (const v of document.querySelectorAll('video')) {
-      const r = v.getBoundingClientRect();
-      const area = r.width * r.height;
-      if (area > bestArea && r.width > 120 && r.height > 80) { best = v; bestArea = area; }
-    }
-    return best ? { v: best, area: bestArea } : null;
-  }
-
-  // The biggest video wins, whether it's in this page or in an embed.
+  // The page's own best video, and each embed's best (as reported), compete on the same
+  // terms: a visible video that has something loaded beats a hidden or empty one, then the
+  // bigger one wins. Area alone isn't enough: some sites keep an empty <video> the same
+  // size as the real one, just hidden.
   function findVideo() {
-    const local = findLocalVideo();
-    let best = local ? localHandle(local.v) : null, bestArea = local ? local.area : 0;
+    const local = pickVideo();
+    let best = local ? localHandle(local.v) : null, bestRank = local ? local.rank : null;
     const n = Date.now();
     for (const [frameId, f] of frames) {
       if (!f.snap || n - f.seenAt > 2500) continue;
-      if (f.snap.area > bestArea) { best = remoteHandle(frameId, f.snap.vid); bestArea = f.snap.area; }
+      const rank = f.snap.rank || { tier: 0, area: f.snap.area || 0, playing: !f.snap.paused };
+      if (!bestRank || betterRank(rank, bestRank)) { best = remoteHandle(frameId, f.snap.vid); bestRank = rank; }
     }
     return best;
   }
@@ -837,6 +831,72 @@
     if (saved && saved.room) { startParty({ room: saved.room, server: saved.server }); everJoined = true; } // a reload is a rejoin
   })();
   // ------------------------------------------------------------ embedded-frame agent
+  // ------------------------------------------------------------ choosing the video
+  // Used by the top page and by embedded frames. Ranks every <video> big enough to be a
+  // player (not a thumbnail preview): first by whether it has something loaded, then by
+  // whether it's actually visible, then on screen, then size. An empty or hidden <video>
+  // only wins when there's nothing better.
+  function rankVideo(v) {
+    const r = v.getBoundingClientRect();
+    if (r.width <= 120 || r.height <= 80) return null;
+    const hasSource = v.readyState > 0 || !!v.srcObject || (!!v.currentSrc && !v.error) ||
+      (Number.isFinite(v.duration) && v.duration > 0);
+    let visible = true;
+    try {
+      if (typeof v.checkVisibility === 'function') {
+        visible = v.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true });
+      } else {
+        const cs = getComputedStyle(v);
+        visible = cs.visibility !== 'hidden' && cs.display !== 'none' && parseFloat(cs.opacity) > 0;
+      }
+    } catch (_) { /* keep visible */ }
+    const onScreen = r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth;
+    return { tier: (hasSource ? 4 : 0) + (visible ? 2 : 0) + (onScreen ? 1 : 0), area: r.width * r.height, playing: !v.paused };
+  }
+  function betterRank(a, b) {
+    if (a.tier !== b.tier) return a.tier > b.tier;
+    // Two players about the same size (e.g. stacked on top of each other): the playing one.
+    if (Math.abs(a.area - b.area) <= 0.05 * Math.max(a.area, b.area) && a.playing !== b.playing) return a.playing;
+    return a.area > b.area;
+  }
+  // Some players put their <video> inside a web component's shadow root, where a normal
+  // querySelectorAll can't see it. Extensions can look inside both open and closed ones.
+  function shadowVideos(root, out, depth) {
+    if (depth > 8) return;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    for (let el = walker.nextNode(); el; el = walker.nextNode()) {
+      let sr = el.shadowRoot;
+      if (!sr && el.localName.includes('-')) {
+        try { sr = chrome.dom && chrome.dom.openOrClosedShadowRoot ? chrome.dom.openOrClosedShadowRoot(el) : null; } catch (_) { sr = null; }
+      }
+      if (!sr) continue;
+      for (const v of sr.querySelectorAll('video')) out.push(v);
+      shadowVideos(sr, out, depth + 1);
+    }
+  }
+  function pickVideo() {
+    const pick = (list) => {
+      let best = null, bestRank = null;
+      for (const v of list) {
+        const rank = rankVideo(v);
+        if (rank && (!bestRank || betterRank(rank, bestRank))) { best = v; bestRank = rank; }
+      }
+      return best ? { v: best, rank: bestRank, area: bestRank.area } : null;
+    };
+    const light = pick(document.querySelectorAll('video'));
+    // Only walk shadow roots (slower) when the page's own videos aren't a clear winner.
+    if (light && light.rank.tier === 7) return light;
+    // The walk is cached for 2 s; a removed video just ranks as null afterwards.
+    // (Kept on the function because frames return before the top page's code runs.)
+    const c = pickVideo.cache || (pickVideo.cache = { at: 0, list: [] });
+    if (Date.now() - c.at > 2000) { c.list = []; shadowVideos(document, c.list, 0); c.at = Date.now(); }
+    const deep = c.list;
+    if (!deep.length) return light;
+    const shadow = pick(deep);
+    if (!light) return shadow;
+    return shadow && betterRank(shadow.rank, light.rank) ? shadow : light;
+  }
+
   // Runs inside iframes. Reports this frame's main video to the top page (through the
   // extension's background worker, so the page itself can't forge these messages) and
   // carries out play/pause/seek commands. It only talks while the top page is in a party.
@@ -850,33 +910,25 @@
     const up = (msg) => { try { chrome.runtime.sendMessage({ __ts: 'up', msg }).catch(() => {}); } catch (_) { activeUntil = 0; } };
     const vidOf = (v) => { if (!vids.has(v)) vids.set(v, Math.random().toString(36).slice(2, 10)); return vids.get(v); };
 
-    function pick() {
-      let best = null, bestArea = 0;
-      for (const v of document.querySelectorAll('video')) {
-        const r = v.getBoundingClientRect();
-        const area = r.width * r.height;
-        if (area > bestArea && r.width > 120 && r.height > 80) { best = v; bestArea = area; }
-      }
-      return best ? { v: best, area: bestArea } : null;
-    }
-    function snapOf(v, area) {
+    function snapOf(v) {
+      const rank = rankVideo(v) || { tier: 0, area: 0, playing: !v.paused };
       return { vid: vidOf(v), t: v.currentTime, paused: v.paused, ended: v.ended, seeking: v.seeking,
-        duration: Number.isFinite(v.duration) ? v.duration : 0, readyState: v.readyState, rate: v.playbackRate, area };
+        duration: Number.isFinite(v.duration) ? v.duration : 0, readyState: v.readyState, rate: v.playbackRate,
+        area: rank.area, rank };
     }
     function report() {
       if (Date.now() > activeUntil) return;
-      const p = pick();
+      const p = pickVideo();
       if (!p) return;
       bind(p.v);
-      up({ type: 'snap', snap: snapOf(p.v, p.area) });
+      up({ type: 'snap', snap: snapOf(p.v) });
     }
     function bind(v) {
       if (bound === v) return;
       bound = v;
       const send = (name, user) => {
         if (bound !== v || Date.now() > activeUntil) return;
-        const r = v.getBoundingClientRect();
-        up({ type: 'event', name, vid: vidOf(v), user, snap: snapOf(v, r.width * r.height) });
+        up({ type: 'event', name, vid: vidOf(v), user, snap: snapOf(v) });
       };
       v.addEventListener('play', () => send('play', recently(1500)));
       v.addEventListener('pause', () => send('pause', recently(1500)));
