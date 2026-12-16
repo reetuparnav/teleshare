@@ -235,6 +235,7 @@
   let blocked = false;
   let seekCooldownUntil = 0;
   let ourSeekAt = 0;
+  let boundAt = 0;
   let recentHardSeeks = [];
   let lastDrift = 0;
   let lastUserInput = 0;
@@ -355,10 +356,17 @@
 
   function onVideoEvent(name, user) {
     if (!session || !roomMatchesPage() || !state || !video) return;
+    // Players often pause and resume around a seek, and a player that has just appeared
+    // (the viewer pressed play to start it) jumps around while it starts up. Those come right
+    // after a real click, so without this they'd be broadcast as the viewer's own pause/play
+    // and pause, or rewind, everyone else.
+    const n = Date.now();
+    const settling = video.seeking || n - ourSeekAt < 2000 || n - boundAt < 3000;
+    if ((name === 'play' || name === 'pause') && settling) return;
     if (name === 'play') { if (!state.playing && user) act('play', video.currentTime); }
     else if (name === 'pause') { if (!video.ended && state.playing && user) act('pause', video.currentTime); }
     else if (name === 'seeked') {
-      if (Date.now() - ourSeekAt < 1500) return; // our own correction landing
+      if (n - ourSeekAt < 1500 || n - boundAt < 3000) return; // our own correction landing, or the player starting up
       if (Math.abs(video.currentTime - expected()) > 1 && user) act('seek', video.currentTime);
     } else if (name === 'ended') {
       if (state.playing) conn.send({ t: 'ended', position: video.duration, mediaUrl: state.media.url });
@@ -368,6 +376,7 @@
   function bindVideo(h) {
     if ((h && h.key) === (video && video.key)) return;
     video = h;
+    boundAt = Date.now();
     playPending = false;
     ui.refresh();
   }
